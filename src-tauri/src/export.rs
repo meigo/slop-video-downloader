@@ -11,17 +11,12 @@ const STDERR_TRUNCATE: usize = 500;
 const SECTION_FORMAT: &str = "bv*+ba/b";
 
 /// What to write to disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportKind {
+    #[default]
     Video,
     Audio,
-}
-
-impl Default for ExportKind {
-    fn default() -> Self {
-        Self::Video
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -108,8 +103,29 @@ pub fn full_download_args(url: &str, out_template: &str, pin: bool) -> Vec<Strin
     )
 }
 
+// Seek to the preceding keyframe and let the decoder discard pre-roll.
+// This avoids decoding hours of unrelated footage for a short late cut.
+fn input_args(input: &str, trim: Option<(f64, f64)>) -> Vec<String> {
+    let mut args = vec![
+        "-nostdin".into(),
+        "-abort_on".into(),
+        "empty_output_stream".into(),
+        "-y".into(),
+        "-protocol_whitelist".into(),
+        "file".into(),
+    ];
+    if let Some((start, _)) = trim {
+        args.extend(["-ss".into(), start.to_string()]);
+    }
+    args.extend(["-i".into(), input.into()]);
+    if let Some((start, end)) = trim {
+        args.extend(["-t".into(), (end - start).to_string()]);
+    }
+    args
+}
+
 /// ffmpeg args: H.264 re-encode, optional scale/audio strip, faststart.
-/// When `trim` is Some((start, end)), applies output seeking after `-i` (accurate).
+/// Input seeking uses FFmpeg accurate seek during transcoding.
 pub fn ffmpeg_transcode_args(
     input: &str,
     output: &str,
@@ -117,15 +133,13 @@ pub fn ffmpeg_transcode_args(
     include_audio: bool,
     trim: Option<(f64, f64)>,
 ) -> Vec<String> {
-    let mut args = vec!["-y".into(), "-i".into(), input.into()];
+    let mut args = input_args(input, trim);
 
-    if let Some((start, end)) = trim {
-        args.push("-ss".into());
-        args.push(format!("{start}"));
-        args.push("-to".into());
-        args.push(format!("{end}"));
+    args.extend(["-map", "0:V:0"].map(String::from));
+    if include_audio {
+        args.extend(["-map", "0:a:0?"].map(String::from));
     }
-
+    args.extend(["-pix_fmt", "yuv420p", "-fps_mode", "vfr"].map(String::from));
     args.push("-c:v".into());
     args.push("libx264".into());
     args.push("-preset".into());
@@ -133,10 +147,11 @@ pub fn ffmpeg_transcode_args(
     args.push("-crf".into());
     args.push("20".into());
 
-    if let Some(h) = max_height {
-        args.push("-vf".into());
-        args.push(format!("scale=-2:'min({h},ih)'"));
-    }
+    args.push("-vf".into());
+    args.push(match max_height {
+        Some(h) => format!("scale=-2:'max(2,trunc(min({h},ih)/2)*2)'"),
+        None => "pad=ceil(iw/2)*2:ceil(ih/2)*2".into(),
+    });
 
     if include_audio {
         args.push("-c:a".into());
@@ -152,19 +167,13 @@ pub fn ffmpeg_transcode_args(
 }
 
 /// ffmpeg args: audio-only AAC in `.m4a` from a **local** media file.
-/// When `trim` is Some((start, end)), applies output seeking after `-i`.
+/// Uses the same time range as the video encoder.
 pub fn ffmpeg_audio_extract_args(
     input: &str,
     output: &str,
     trim: Option<(f64, f64)>,
 ) -> Vec<String> {
-    let mut args = vec!["-y".into(), "-i".into(), input.into()];
-    if let Some((start, end)) = trim {
-        args.push("-ss".into());
-        args.push(format!("{start}"));
-        args.push("-to".into());
-        args.push(format!("{end}"));
-    }
+    let mut args = input_args(input, trim);
     args.push("-vn".into());
     args.push("-map".into());
     args.push("0:a:0?".into());
@@ -232,32 +241,42 @@ fn emit_progress(app: &AppHandle, phase: &str, message: &str, pct: Option<f64>) 
     );
 }
 
-/// If `path` exists, append ` (1)`, ` (2)`, … before the extension.
-fn unique_output_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("clip");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("mp4");
-
-    let mut n = 1u32;
-    loop {
-        let candidate = parent.join(format!("{stem} ({n}).{ext}"));
-        if !candidate.exists() {
-            return candidate;
+// Publish without a check-then-rename race. Hard links expose only complete
+// files. On volumes without link support, reserve the name before copying.
+fn publish(encoded: &Path, path: &Path) -> std::io::Result<PathBuf> {
+    use std::fs::{File, OpenOptions};
+    use std::io::{copy, ErrorKind};
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("clip");
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("mp4");
+    for n in 0..=u32::MAX {
+        let candidate = if n == 0 {
+            path.to_owned()
+        } else {
+            path.with_file_name(format!("{stem} ({n}).{ext}"))
+        };
+        match std::fs::hard_link(encoded, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(_) => {}
         }
-        n = n.saturating_add(1);
-        if n == 0 {
-            return path;
+        let mut source = File::open(encoded)?;
+        let mut output = match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = copy(&mut source, &mut output).and_then(|_| output.sync_all()) {
+            drop(output);
+            let _ = std::fs::remove_file(candidate);
+            return Err(e);
         }
+        return Ok(candidate);
     }
+    Err(ErrorKind::AlreadyExists.into())
 }
 
 fn find_media_file(work_dir: &Path, stem_prefix: &str) -> Result<PathBuf, String> {
@@ -267,8 +286,8 @@ fn find_media_file(work_dir: &Path, stem_prefix: &str) -> Result<PathBuf, String
         return Ok(preferred_mp4);
     }
 
-    let entries = std::fs::read_dir(work_dir)
-        .map_err(|e| format!("Failed to read export temp dir: {e}"))?;
+    let entries =
+        std::fs::read_dir(work_dir).map_err(|e| format!("Failed to read export temp dir: {e}"))?;
     let mut candidates: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -297,128 +316,64 @@ fn find_media_file(work_dir: &Path, stem_prefix: &str) -> Result<PathBuf, String
     ))
 }
 
-fn run_ytdlp(args: Vec<String>) -> Result<std::process::Output, String> {
-    crate::proc::command("yt-dlp")
-        .args(args)
-        .output()
-        .map_err(|e| format!("Failed to run yt-dlp: {e}"))
+struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[tauri::command]
-pub async fn export_clip(app: AppHandle, opts: ExportOpts) -> Result<ExportResult, String> {
-    let url = crate::source::normalize_source_url(&opts.url)
-        .ok_or_else(|| crate::source::UNSUPPORTED_SITE_MESSAGE.to_string())?;
-
-    if opts.end_secs <= opts.start_secs {
+pub async fn export_clip(
+    app: AppHandle,
+    opts: ExportOpts,
+    active: tauri::State<'_, crate::preview::ActivePreview>,
+    local: tauri::State<'_, crate::local::LocalSource>,
+    exports: tauri::State<'_, crate::job::Exports>,
+) -> Result<ExportResult, String> {
+    let job = exports.begin()?;
+    if !opts.start_secs.is_finite()
+        || !opts.end_secs.is_finite()
+        || opts.start_secs < 0.0
+        || opts.end_secs <= opts.start_secs
+    {
         return Err("end_secs must be greater than start_secs".to_string());
     }
 
     let out_dir = PathBuf::from(&opts.out_dir);
-    std::fs::create_dir_all(&out_dir)
-        .map_err(|e| format!("Failed to create out_dir: {e}"))?;
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("Failed to create out_dir: {e}"))?;
 
     let audio_only = opts.export_kind == ExportKind::Audio;
     let ext = if audio_only { "m4a" } else { "mp4" };
     let filename = build_clip_filename(&opts.title, opts.start_secs, opts.end_secs, ext);
-    let final_path = unique_output_path(out_dir.join(&filename));
 
     let work_dir = std::env::temp_dir()
         .join("slop-video-downloader")
         .join(format!("export-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&work_dir)
-        .map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    std::fs::create_dir_all(&work_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
 
+    let _cleanup = WorkDir(work_dir.clone());
     let start = opts.start_secs;
     let end = opts.end_secs;
 
-    let pin = crate::ytdlp::client_pin_required();
-
-    // --- 1) Try section download ---
-    emit_progress(
-        &app,
-        "download",
-        if audio_only {
-            "Downloading section for audio extract…"
-        } else {
-            "Downloading clip section…"
-        },
-        Some(0.0),
-    );
-
-    let section_template = work_dir
-        .join("raw.%(ext)s")
-        .to_string_lossy()
-        .into_owned();
-    let url_section = url.clone();
-    let section_args = section_download_args(&url_section, start, end, &section_template, pin);
-    let section_output = tauri::async_runtime::spawn_blocking(move || run_ytdlp(section_args))
-        .await
-        .map_err(|e| e.to_string())??;
-
-    let mut needs_trim = true;
-    let mut raw_path: Option<PathBuf> = None;
-    let mut section_err: Option<String> = None;
-
-    if section_output.status.success() {
-        match find_media_file(&work_dir, "raw") {
-            Ok(p) => {
-                raw_path = Some(p);
-                needs_trim = false;
-            }
-            Err(e) => {
-                section_err = Some(e);
-            }
-        }
+    let (raw_path, needs_trim) = if opts.url.starts_with("local:") {
+        (local.original(&opts.url)?, true)
     } else {
-        section_err = Some(truncate_err(&String::from_utf8_lossy(
-            &section_output.stderr,
-        )));
-    }
-
-    // --- 2) Full download + ffmpeg trim when section path fails ---
-    if needs_trim {
-        emit_progress(
-            &app,
-            "download",
-            "Section download unavailable — downloading full media (then trim)…",
-            Some(15.0),
-        );
-        let full_template = work_dir
-            .join("raw_full.%(ext)s")
-            .to_string_lossy()
-            .into_owned();
-        let url_full = url.clone();
-        let full_args = full_download_args(&url_full, &full_template, pin);
-        let full_output = tauri::async_runtime::spawn_blocking(move || run_ytdlp(full_args))
-            .await
-            .map_err(|e| e.to_string())??;
-
-        if !full_output.status.success() {
-            let _ = std::fs::remove_dir_all(&work_dir);
-            let mut msg = truncate_err(&String::from_utf8_lossy(&full_output.stderr));
-            if let Some(se) = section_err {
-                if !se.is_empty() && se != "command failed with no error output" {
-                    msg = format!("{se} | full download: {msg}");
-                }
+        let url = crate::source::normalize_source_url(&opts.url)
+            .ok_or_else(|| crate::source::UNSUPPORTED_SITE_MESSAGE.to_string())?;
+        let cached = match (audio_only, opts.max_height, active.file(&url)) {
+            (false, Some(height), Some(path)) => {
+                crate::preview::reusable(path, height, opts.include_audio).await
             }
-            return Err(msg);
+            _ => None,
+        };
+        if let Some(path) = cached {
+            (path, true)
+        } else {
+            download_media(&app, &job, &url, &work_dir, start, end, audio_only).await?
         }
-
-        match find_media_file(&work_dir, "raw_full") {
-            Ok(p) => {
-                raw_path = Some(p);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(&work_dir);
-                return Err(e);
-            }
-        }
-    }
-
-    let raw_path = raw_path.ok_or_else(|| {
-        let _ = std::fs::remove_dir_all(&work_dir);
-        "Download produced no media file".to_string()
-    })?;
+    };
 
     // --- encode (never pass http(s) URLs into ffmpeg) ---
     emit_progress(
@@ -440,36 +395,29 @@ pub async fn export_clip(app: AppHandle, opts: ExportOpts) -> Result<ExportResul
 
     let input = raw_path.to_string_lossy().into_owned();
     if input.starts_with("http://") || input.starts_with("https://") {
-        let _ = std::fs::remove_dir_all(&work_dir);
         return Err(format!(
             "Download produced a stream URL instead of a local file; try updating yt-dlp (`{}`) and retry.",
             crate::deps::upgrade_hint()
         ));
     }
-    let output = final_path.to_string_lossy().into_owned();
+    // Encode beside the destination so publishing the finished file is atomic.
+    let staging = out_dir.join(format!(".slop-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    let staging = WorkDir(staging);
+    let encoded = staging.0.join(format!("encoded.{ext}"));
+    let output = encoded.to_string_lossy().into_owned();
     let max_height = opts.max_height;
     let include_audio = opts.include_audio;
-    let trim = if needs_trim {
-        Some((start, end))
-    } else {
-        None
-    };
+    let trim = if needs_trim { Some((start, end)) } else { None };
 
-    let ff_output = tauri::async_runtime::spawn_blocking(move || {
-        let args = if audio_only {
-            ffmpeg_audio_extract_args(&input, &output, trim)
-        } else {
-            ffmpeg_transcode_args(&input, &output, max_height, include_audio, trim)
-        };
-        crate::proc::command("ffmpeg").args(args).output()
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| format!("Failed to run ffmpeg: {e}"))?;
+    let args = if audio_only {
+        ffmpeg_audio_extract_args(&input, &output, trim)
+    } else {
+        ffmpeg_transcode_args(&input, &output, max_height, include_audio, trim)
+    };
+    let ff_output = job.run("ffmpeg", args).await?;
 
     if !ff_output.status.success() {
-        let _ = std::fs::remove_file(&final_path);
-        let _ = std::fs::remove_dir_all(&work_dir);
         let mut msg = truncate_err(&String::from_utf8_lossy(&ff_output.stderr));
         if msg.contains("403") || msg.contains("Forbidden") {
             msg.push_str(&format!(
@@ -480,22 +428,122 @@ pub async fn export_clip(app: AppHandle, opts: ExportOpts) -> Result<ExportResul
         return Err(msg);
     }
 
-    if !final_path.is_file() {
-        let _ = std::fs::remove_dir_all(&work_dir);
+    if !encoded.is_file() {
         return Err("ffmpeg completed but output file not found".to_string());
     }
 
-    let _ = std::fs::remove_dir_all(&work_dir);
-
+    let final_path = publish(&encoded, &out_dir.join(&filename))
+        .map_err(|e| format!("Failed to save export: {e}"))?;
     let output_path = final_path.to_string_lossy().into_owned();
     emit_progress(&app, "done", "Export complete", Some(100.0));
 
     Ok(ExportResult { output_path })
 }
 
+async fn download_media(
+    app: &AppHandle,
+    job: &crate::job::Job<'_>,
+    url: &str,
+    work_dir: &Path,
+    start: f64,
+    end: f64,
+    audio_only: bool,
+) -> Result<(PathBuf, bool), String> {
+    let pin = crate::ytdlp::client_pin_required();
+
+    // --- 1) Try section download ---
+    emit_progress(
+        app,
+        "download",
+        if audio_only {
+            "Downloading section for audio extract…"
+        } else {
+            "Downloading clip section…"
+        },
+        Some(0.0),
+    );
+
+    let section_template = work_dir.join("raw.%(ext)s").to_string_lossy().into_owned();
+
+    let section_args = section_download_args(url, start, end, &section_template, pin);
+    let section_output = job.run("yt-dlp", section_args).await?;
+
+    let mut needs_trim = true;
+    let mut raw_path: Option<PathBuf> = None;
+    let mut section_err: Option<String> = None;
+
+    if section_output.status.success() {
+        match find_media_file(work_dir, "raw") {
+            Ok(p) => {
+                raw_path = Some(p);
+                needs_trim = false;
+            }
+            Err(e) => {
+                section_err = Some(e);
+            }
+        }
+    } else {
+        section_err = Some(truncate_err(&String::from_utf8_lossy(
+            &section_output.stderr,
+        )));
+    }
+
+    // --- 2) Full download + ffmpeg trim when section path fails ---
+    if needs_trim {
+        emit_progress(
+            app,
+            "download",
+            "Section download unavailable — downloading full media (then trim)…",
+            Some(15.0),
+        );
+        let full_template = work_dir
+            .join("raw_full.%(ext)s")
+            .to_string_lossy()
+            .into_owned();
+
+        let full_args = full_download_args(url, &full_template, pin);
+        let full_output = job.run("yt-dlp", full_args).await?;
+
+        if !full_output.status.success() {
+            let mut msg = truncate_err(&String::from_utf8_lossy(&full_output.stderr));
+            if let Some(se) = section_err {
+                if !se.is_empty() && se != "command failed with no error output" {
+                    msg = format!("{se} | full download: {msg}");
+                }
+            }
+            return Err(msg);
+        }
+
+        match find_media_file(work_dir, "raw_full") {
+            Ok(p) => {
+                raw_path = Some(p);
+            }
+            Err(e) => {
+                return Err(e);
+            }
+        }
+    }
+
+    let raw_path = raw_path.ok_or_else(|| "Download produced no media file".to_string())?;
+    Ok((raw_path, needs_trim))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishing_never_overwrites_an_existing_export() {
+        let dir = crate::preview::PreviewDir::create().unwrap();
+        let original = dir.path().join("clip.mp4");
+        let encoded = dir.path().join("new.mp4");
+        std::fs::write(&original, b"old").unwrap();
+        std::fs::write(&encoded, b"new").unwrap();
+        let saved = publish(&encoded, &original).unwrap();
+        assert_eq!(saved, dir.path().join("clip (1).mp4"));
+        assert_eq!(std::fs::read(original).unwrap(), b"old");
+        assert_eq!(std::fs::read(saved).unwrap(), b"new");
+    }
 
     #[test]
     fn download_sections_format() {
@@ -526,11 +574,7 @@ mod tests {
 
     #[test]
     fn full_download_args_no_sections() {
-        let args = full_download_args(
-            "https://vimeo.com/123456789",
-            "/tmp/raw_full.%(ext)s",
-            true,
-        );
+        let args = full_download_args("https://vimeo.com/123456789", "/tmp/raw_full.%(ext)s", true);
         assert!(!args.iter().any(|a| a.contains("download-sections")));
         assert!(args.contains(&SECTION_FORMAT.to_string()));
         assert!(args.contains(&"--merge-output-format".to_string()));
@@ -560,12 +604,18 @@ mod tests {
     }
 
     #[test]
-    fn ffmpeg_trim_includes_ss_to() {
-        let args =
-            ffmpeg_transcode_args("/tmp/in.mp4", "/tmp/out.mp4", None, true, Some((10.0, 25.0)));
+    fn ffmpeg_trim_seeks_before_decoding() {
+        let args = ffmpeg_transcode_args(
+            "/tmp/in.mp4",
+            "/tmp/out.mp4",
+            None,
+            true,
+            Some((10.0, 25.0)),
+        );
         assert!(args.contains(&"-ss".to_string()));
         assert!(args.contains(&"10".to_string()) || args.iter().any(|a| a.starts_with("10")));
-        assert!(args.contains(&"-to".to_string()));
+        assert!(args.contains(&"-t".to_string()));
+        assert!(args.iter().position(|a| a == "-ss") < args.iter().position(|a| a == "-i"));
     }
 
     #[test]
@@ -579,4 +629,3 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("/tmp/out.m4a"));
     }
 }
-

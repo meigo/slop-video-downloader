@@ -42,7 +42,13 @@ pub fn build_clip_filename(title: &str, start_secs: f64, end_secs: f64, ext: &st
     let end = format_filename_time(end_secs);
     let ext = ext.trim_start_matches('.');
     let ext = if ext.is_empty() { "mp4" } else { ext };
-    format!("{safe}_{start}-{end}.{ext}")
+    // Reserve room for duplicate numbering on filesystems with 255-byte names.
+    let suffix = format!("_{start}-{end}.{ext}");
+    let mut limit = safe.len().min(240usize.saturating_sub(suffix.len()));
+    while !safe.is_char_boundary(limit) {
+        limit -= 1;
+    }
+    format!("{}{suffix}", safe[..limit].trim_end())
 }
 
 #[cfg(test)]
@@ -62,6 +68,12 @@ mod tests {
             "My Video Cool Thing"
         );
         assert_eq!(sanitize_title("  a   b  "), "a b");
+    }
+
+    #[test]
+    fn preserves_unicode_and_time_suffix_for_long_names() {
+        let name = build_clip_filename(&"💎".repeat(90), 0.0, 60.0, "mp4");
+        assert_eq!(name, format!("{}_00m00s-01m00s.mp4", "💎".repeat(55)));
     }
 
     #[test]

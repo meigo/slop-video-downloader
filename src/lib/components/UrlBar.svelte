@@ -4,16 +4,18 @@
   import LoaderCircle from "@lucide/svelte/icons/loader-circle";
 
   interface Props {
+    online: boolean;
     url: string;
     busy?: boolean;
+    disabled?: boolean;
     onFetch: () => void;
   }
 
-  let { url = $bindable(), busy = false, onFetch }: Props = $props();
+  let { online, url = $bindable(), busy = false, disabled = false, onFetch }: Props = $props();
 
   function submit(event: Event) {
     event.preventDefault();
-    if (!busy) onFetch();
+    if (!busy && !disabled) onFetch();
   }
 </script>
 
@@ -22,13 +24,13 @@
     <Link2 class="lead-icon" size={16} strokeWidth={2} aria-hidden="true" />
     <input
       type="url"
-      placeholder="Paste a YouTube, Vimeo, or X URL…"
+      placeholder={online ? "Paste a YouTube, Vimeo, or X URL…" : "Install yt-dlp to fetch URLs"}
       bind:value={url}
-      disabled={busy}
+      disabled={busy || disabled}
       aria-label="Video URL"
     />
   </div>
-  <button type="submit" disabled={busy}>
+  <button type="submit" disabled={busy || disabled}>
     {#if busy}
       <LoaderCircle class="spin" size={16} strokeWidth={2} aria-hidden="true" />
       <span>Fetching…</span>
@@ -41,6 +43,7 @@
 
 <style>
   .url-bar {
+    min-width: 0;
     display: flex;
     gap: 0.5rem;
     width: 100%;

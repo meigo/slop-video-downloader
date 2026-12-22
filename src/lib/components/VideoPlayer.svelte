@@ -1,5 +1,7 @@
 <script lang="ts">
   import { convertFileSrc } from "@tauri-apps/api/core";
+  import StepBack from "@lucide/svelte/icons/step-back";
+  import StepForward from "@lucide/svelte/icons/step-forward";
   import FastForward from "@lucide/svelte/icons/fast-forward";
   import Film from "@lucide/svelte/icons/film";
   import Pause from "@lucide/svelte/icons/pause";
@@ -18,6 +20,11 @@
 
   interface Props {
     /** Raw URL or filesystem path from preview. */
+    fps: number | null;
+    onStep: (direction: number) => void;
+    onSkip: (delta: number) => void;
+    onStop: () => void;
+    onPlayPause: () => void;
     src: string;
     /** `"stream"` uses src as-is; `"file"` goes through convertFileSrc. */
     mode: "stream" | "file";
@@ -31,6 +38,11 @@
   }
 
   let {
+    fps,
+    onStep,
+    onSkip,
+    onStop,
+    onPlayPause,
     src,
     mode,
     currentTime = $bindable(0),
@@ -49,6 +61,7 @@
 
   const displaySrc = $derived(mode === "file" ? convertFileSrc(src) : src);
 
+  const rate = $derived(fps ? fps + " fps" : "estimated 30 fps");
   const SKIP_SECS = 5;
   const ICON = 18;
 
@@ -88,6 +101,17 @@
     }
   });
 
+  // Native timeupdate may be several frames apart. Sample only during a loop.
+  $effect(() => {
+    if (playbackMode !== "selection" || !el) return;
+    let frame = requestAnimationFrame(update);
+    function update() {
+      if (!el?.seeking) onTimeUpdate();
+      frame = requestAnimationFrame(update);
+    }
+    return () => cancelAnimationFrame(frame);
+  });
+
   function onTimeUpdate() {
     if (!el || seeking) return;
     currentTime = el.currentTime;
@@ -112,22 +136,6 @@
     onError?.();
   }
 
-  function onTogglePlay() {
-    togglePlay();
-  }
-
-  function onStop() {
-    if (!el) return;
-    el.pause();
-    seek(0);
-  }
-
-  function onSkip(delta: number) {
-    if (!el) return;
-    const d = Number.isFinite(el.duration) ? el.duration : 0;
-    seek(Math.min(Math.max(0, el.currentTime + delta), d));
-  }
-
   function onToggleMute() {
     if (!el) return;
     el.muted = !el.muted;
@@ -143,10 +151,6 @@
       el.muted = false;
       muted = false;
     }
-  }
-
-  function onVideoClick() {
-    togglePlay();
   }
 
   onDestroy(() => {
@@ -167,7 +171,7 @@
         onpause={syncPlayState}
         onended={syncPlayState}
         onerror={handleError}
-        onclick={onVideoClick}
+        onclick={onPlayPause}
         controls={false}
         playsinline
       ></video>
@@ -202,7 +206,7 @@
                 : "Pause full video (Space)"
           }
           aria-label={paused ? "Play full video" : "Pause"}
-          onclick={onTogglePlay}
+          onclick={onPlayPause}
         >
           {#if paused}
             <Play size={ICON} strokeWidth={2} aria-hidden="true" />
@@ -221,6 +225,12 @@
           onclick={() => onSkip(SKIP_SECS)}
         >
           <FastForward size={ICON} strokeWidth={2} aria-hidden="true" />
+        </button>
+        <button class="ctrl" aria-label="Previous frame" title="Previous frame (,) · {rate}" onclick={() => onStep(-1)}>
+          <StepBack size={16} />
+        </button>
+        <button class="ctrl" aria-label="Next frame" title="Next frame (.) · {rate}" onclick={() => onStep(1)}>
+          <StepForward size={16} />
         </button>
       </div>
 
@@ -276,6 +286,7 @@
 
 <style>
   .player {
+    container-type: inline-size;
     height: 100%;
     min-height: 240px;
     display: flex;
@@ -288,9 +299,9 @@
   }
 
   .stage {
-    flex: 0 1 auto;
+    flex: 1 1 0;
+    position: relative;
     min-height: 180px;
-    max-height: 380px;
     width: 100%;
     background: #000;
     display: flex;
@@ -299,9 +310,10 @@
   }
 
   video {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
-    max-height: 380px;
     object-fit: contain;
     background: #000;
     display: block;
@@ -348,7 +360,7 @@
     min-width: 2.75rem;
     background: var(--accent);
     border-color: transparent;
-    color: #fff;
+    color: var(--bg);
   }
 
   button.ctrl.primary:hover:not(:disabled) {
@@ -431,5 +443,12 @@
     font-size: 0.9rem;
     min-height: 240px;
     background: var(--surface);
+  }
+  @container (max-width: 640px) {
+    .time, .mode-badge { display: none; }
+  }
+  @container (max-width: 380px) {
+    .volume input { display: none; }
+    .volume { min-width: 0; }
   }
 </style>

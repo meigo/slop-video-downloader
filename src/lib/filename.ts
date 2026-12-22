@@ -19,5 +19,10 @@ export function buildClipFilename(
   const start = formatFilenameTime(startSecs);
   const end = formatFilenameTime(endSecs);
   const cleanExt = (ext.startsWith(".") ? ext.slice(1) : ext) || "mp4";
-  return `${safe}_${start}-${end}.${cleanExt}`;
+  // Match the backend's UTF-8 byte budget, including the time suffix.
+  const suffix = `_${start}-${end}.${cleanExt}`;
+  const encoder = new TextEncoder();
+  const buffer = new Uint8Array(Math.max(0, 240 - encoder.encode(suffix).length));
+  const { read } = encoder.encodeInto(safe, buffer);
+  return safe.slice(0, read).trimEnd() + suffix;
 }

@@ -2,13 +2,13 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Desktop app that turns a public **YouTube**, **Vimeo**, or **X (Twitter)** video URL into a short, browser-friendly **H.264 + AAC MP4** clip (or AAC **M4A** audio).
+Desktop app that turns a local video or a public **YouTube**, **Vimeo**, or **X (Twitter)** video URL into a short, browser-friendly **H.264 + AAC MP4** clip (or AAC **M4A** audio).
 
-Paste a URL → preview in-app → set in/out on a timeline → export a trimmed clip (default max height 1080p, audio on, save under `~/Movies/Slop Refs`).
+Open a file or paste a URL → preview in-app → set in/out on a timeline → export a trimmed clip (default max height 1080p, audio on, save under `~/Movies/Slop Refs`).
 
 ![Slop Video Downloader — URL bar, player, export panel, and timeline](docs/screenshot.png)
 
-**Stack:** Tauri 2 + SvelteKit + TypeScript, with **yt-dlp** and **ffmpeg** as external tools on your `PATH`.
+**Stack:** Tauri 2 + SvelteKit + TypeScript, with **FFmpeg**, **ffprobe**, and optionally **yt-dlp** as external tools on your `PATH`.
 
 **Platforms:** macOS (Apple Silicon and Intel) and Windows (64-bit), both on the
 [releases page](https://github.com/meigo/slop-video-downloader/releases). The Windows builds
@@ -19,8 +19,9 @@ The builds are not signed with an Apple Developer ID, so macOS blocks the first 
 
 ## Features
 
+- Open a file with **⌘/Ctrl + O** or drag it into the window
 - YouTube / Vimeo / X URL paste + metadata fetch
-- Hybrid preview (stream first, local file fallback when required)
+- Local previews with an in-session download cache
 - Timeline in/out with drag handles, **To In** / **To Out**, **Play selection**, and keyboard shortcuts
 - Full-video play or selection loop
 - Export **video** (H.264 MP4) or **audio only** (AAC M4A)
@@ -33,7 +34,8 @@ The builds are not signed with an Apple Developer ID, so macOS blocks the first 
 |------|--------|
 | **Node.js** | For frontend tooling (`npm`) |
 | **Rust** | Stable toolchain (`rustc` / `cargo`) for the Tauri backend |
-| **yt-dlp** | Metadata, stream URLs, section downloads |
+| **yt-dlp** | Required for online sources only |
+| **ffprobe** | Local media inspection, normally installed with FFmpeg |
 | **ffmpeg** | Trim / mux / transcode to clean H.264+AAC MP4 |
 
 On macOS with Homebrew:
@@ -55,6 +57,8 @@ Also install a recent Node LTS and the [Rust toolchain](https://rustup.rs/). Tau
 
 **Supported sources**
 
+- Local MP4, MOV, M4V, MKV, WebM, AVI and MPEG files with a video track. If the player cannot decode the file, FFmpeg creates a temporary H.264 preview. Exports always read the original.
+
 - **YouTube**, **Vimeo**, and **X (Twitter)** posts that contain video.
 - Other sites are rejected until allowlisted.
 - **Vimeo** and **X** use Chrome cookies (`--cookies-from-browser chrome`): log into the site in Chrome, open the video/post, then Fetch. On macOS, allow Keychain access if prompted. On Windows, Chrome cookie import is broken (Chrome 127+ app-bound encryption), so Vimeo and X are not currently usable on Windows in this app.
@@ -65,7 +69,7 @@ Also install a recent Node LTS and the [Rust toolchain](https://rustup.rs/). Tau
 
 **Notes**
 
-- **yt-dlp and ffmpeg must be on `PATH`.** The app checks at startup and shows install guidance if either is missing. Binaries are not bundled in the installer.
+- Install FFmpeg with ffprobe on your `PATH`. Add yt-dlp for online sources. These tools are installed separately.
 - **Not bundling ffmpeg is deliberate.** An ffmpeg build that can encode H.264 normally links libx264, which is GPL, so shipping one in this MIT-licensed installer would pull GPL obligations (and an H.264 encoder) along with it. Requiring a user-installed ffmpeg keeps that out of the picture — please keep it that way.
 - Keep yt-dlp updated when a site stops working.
 
@@ -99,30 +103,59 @@ Rust backend:
 cd src-tauri && cargo test
 ```
 
-Unit tests do **not** hit live YouTube; they cover URL validation, deps parsing, export naming, and related pure logic.
+With FFmpeg and ffprobe installed, run `cargo test -- --include-ignored` from `src-tauri` to test waveform generation, local file handling and constant- and variable-rate video trims on generated media.
 
 ## Usage
 
 1. Launch the app (`npm run tauri dev` or a built binary).
-2. Confirm yt-dlp and ffmpeg are detected (or follow the install guidance if not).
-3. Paste a **YouTube, Vimeo, or X** video URL and click **Fetch**.
-4. Wait for metadata and preview (stream first; falls back to a local file if streaming fails).
+2. Click **Open file** or drop a video into the window for local editing.
+3. For an online video, paste a YouTube, Vimeo, or X URL and click **Fetch**.
+4. Wait for metadata and a local preview. The filmstrip appears first, followed by the waveform if audio is available.
 5. Set **in** and **out** on the timeline (drag handles, **Set In** / **Set Out**, or keys **I** / **O**). Use **To In** / **To Out** to jump the playhead; **Play selection** loops the range.
-6. Optionally choose **export type** (video MP4 or audio-only M4A), max height / include audio (video only), and output folder (defaults: 1080, audio on, `~/Movies/Slop Refs`).
-7. Click **Export clip** / **Export audio**. Watch progress; on success the file is revealed in Finder (macOS) / equivalent opener elsewhere.
+   Use **Fit selection** to zoom around the trim points or **Fit all** to see the entire video. Zoom with **−** / **+**, the slider, or Ctrl/⌘ + scroll over the ruler. Pan with the lower slider, horizontal scroll, Shift + drag, or middle-button drag. Turn off **Follow** to keep the view fixed during playback. Click the time readout to center the playhead. Zooming and panning leave the export range unchanged.
+   The filmstrip samples the visible range when the preview can seek. Edit **In** and **Out** in seconds or HH:MM:SS.mmm and press Enter. Use ↑ and ↓ in either field to move it by one frame.
+6. Optionally choose **export type** (video MP4 or audio-only M4A), video preset and audio inclusion, and output folder (defaults: 1080, audio on, `~/Movies/Slop Refs`).
+7. Click **Export clip** / **Export audio**. Use **Cancel export** to stop a download or encode. On success the file is revealed in Finder (macOS) / equivalent opener elsewhere.
+
+The panel previews the filename and approximate output size. Existing names receive a numeric suffix. Video estimates vary with content because encoding uses constant quality.
+
+**Saved selections**
+
+The toolbar groups selection playback, trim points, time, editing, snapping and zoom. Hover over an icon for its action and shortcut. The magnet toggles **Snap** and the crosshair toggles **Follow**. Hover over the timeline to preview a frame without moving the playhead. **Snap** aligns trim points with the playhead and saved edges, and with frames at high zoom. Hold Shift while dragging a handle or range to bypass snapping.
+
+Drag the highlighted waveform to move both trim points together. For silent videos, drag the bottom of the selected filmstrip. Drag either edge to adjust one trim point.
+
+Click the bookmark or press **B** to save the current range. The **Selections** strip appears with the first bookmark and disappears when you remove the last one. Click a saved range to load it, or remove it with **×**. Edits affect only the current selection. Use the pencil to name a selection. **Export all** numbers files in list order and uses the clip name or the source title. **Export clip** exports the current selection using the source title.
+
+Batch progress appears on each clip. Skip a queued clip, or cancel the batch to stop the current export and leave completed files in place. Retry a failed or cancelled clip individually.
+
+The app stores the last ten source URLs or file paths with their selections, zoom and export settings on this device. Reopen the same file or fetch the same URL to restore the edit. If the source ID or duration changes, the app starts a fresh edit.
+
+For a capped online video export, the app uses the local preview if ffprobe confirms sufficient height and any requested audio. Otherwise it downloads from the source. Audio-only and source-resolution exports always use the source.
 
 **Export types**
 
-- **Video (MP4)** — H.264 + optional AAC.
+- **Video (MP4)** — H.264 + optional AAC. Small, Compact and Reference cap the height at 480p, 720p and 1080p respectively. Source resolution keeps the original dimensions with even-pixel padding if needed. All presets re-encode.
 - **Audio only (M4A)** — AAC soundtrack for the same in/out range.
 
+The current session caches up to three preview files with a combined budget of 1 GiB. The active file can exceed that budget. Evicted downloads and failed preview jobs are cleaned up, and the cache is cleared on normal window close. The app remembers the last non-maximized window size.
+
 Keyboard (when focus is not in an input):
+
+- **⌘/Ctrl + O** — open a local video
+- **?** — shortcuts reference
+- **B** — save the current selection
+- **⌘/Ctrl + Z** — undo a trim, move, or clip list edit
+- **⌘/Ctrl + Shift + Z** — redo
 
 - **Space** — play / pause  
 - **←** / **→** — skip back / forward **5s** (same as the transport buttons)  
 - **Shift+←** / **Shift+→** — skip **10s**  
 - **I** — set in point to playhead  
 - **O** — set out point to playhead  
+- **,** / **.** — pause and step one frame backward / forward using the reported frame rate (30 fps fallback, approximate for variable frame rates)
+- **+** / **−** — zoom in / out
+- **F** / **0** — fit selection / fit all
 
 Skip steps are fixed seconds (not a fraction of duration) so short reference clips and long videos both feel predictable — the usual web-player pattern (e.g. YouTube).
 

@@ -26,7 +26,7 @@
       <TriangleAlert size={22} strokeWidth={2} aria-hidden="true" />
       <span>Missing tools</span>
     </h1>
-    <p>This app needs yt-dlp and ffmpeg on your PATH.</p>
+    <p>Install FFmpeg with ffprobe to edit local files. URL downloads also need yt-dlp.</p>
 
     <pre class="hint">
       <Terminal size={16} strokeWidth={2} class="hint-icon" aria-hidden="true" />

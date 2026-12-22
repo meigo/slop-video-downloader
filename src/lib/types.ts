@@ -13,6 +13,8 @@ export type VideoMeta = {
   id: string;
   title: string;
   duration_secs: number;
+  fps: number | null;
+  height: number | null;
   thumbnail_url: string | null;
 };
 

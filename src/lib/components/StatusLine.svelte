@@ -73,6 +73,8 @@
     opacity: 0.5;
   }
 
+  .meta, .err { overflow-wrap: anywhere; min-width: 0; }
+
   .err {
     color: var(--danger);
   }

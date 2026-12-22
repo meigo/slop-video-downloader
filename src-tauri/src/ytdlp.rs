@@ -48,7 +48,10 @@ pub(crate) fn installed_ytdlp_version() -> Option<&'static str> {
     static VERSION: OnceLock<Option<String>> = OnceLock::new();
     VERSION
         .get_or_init(|| {
-            let out = crate::proc::command("yt-dlp").arg("--version").output().ok()?;
+            let out = crate::proc::command("yt-dlp")
+                .arg("--version")
+                .output()
+                .ok()?;
             if !out.status.success() {
                 return None;
             }
@@ -67,6 +70,8 @@ pub struct VideoMeta {
     pub id: String,
     pub title: String,
     pub duration_secs: f64,
+    pub fps: Option<f64>,
+    pub height: Option<u64>,
     pub thumbnail_url: Option<String>,
 }
 
@@ -87,10 +92,9 @@ pub struct PreviewResult {
 /// Chrome cookies work for both in practice.
 pub fn ytdlp_site_args(url: &str) -> Vec<String> {
     match crate::source::source_family(url) {
-        Some(SourceFamily::Vimeo) | Some(SourceFamily::X) => vec![
-            "--cookies-from-browser".into(),
-            "chrome".into(),
-        ],
+        Some(SourceFamily::Vimeo) | Some(SourceFamily::X) => {
+            vec!["--cookies-from-browser".into(), "chrome".into()]
+        }
         _ => Vec::new(),
     }
 }
@@ -135,12 +139,7 @@ pub fn with_media_args(url: &str, args: Vec<String>, pin: bool) -> Vec<String> {
 pub fn metadata_args(url: &str) -> Vec<String> {
     with_site_args(
         url,
-        vec![
-            "-J".into(),
-            "--no-playlist".into(),
-            "--".into(),
-            url.into(),
-        ],
+        vec!["-J".into(), "--no-playlist".into(), "--".into(), url.into()],
     )
 }
 
@@ -183,14 +182,53 @@ fn truncate_err(stderr: &str) -> String {
     format_ytdlp_error(stderr)
 }
 
+// Deno can emit ANSI control sequences even when yt-dlp is piped.
+fn plain_log(stderr: &str) -> String {
+    let mut chars = stderr.chars().peekable();
+    let mut output = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.next_if_eq(&'[').is_some() {
+            for code in chars.by_ref() {
+                if ('@'..='~').contains(&code) {
+                    break;
+                }
+            }
+        } else if c == '\n' || !c.is_control() {
+            output.push(c);
+        }
+    }
+    output
+}
+
 /// Map common yt-dlp failures to short user-facing guidance.
 pub fn format_ytdlp_error(stderr: &str) -> String {
-    let trimmed = stderr.trim();
+    let log = plain_log(stderr);
+    let trimmed = log.trim();
     if trimmed.is_empty() {
         return "yt-dlp failed with no error output".to_string();
     }
 
+    // The last fatal message is often preceded by pages of warnings.
+    let fatal = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("ERROR:"));
+    let trimmed = fatal.unwrap_or(trimmed);
     let lower = trimmed.to_ascii_lowercase();
+
+    if lower.contains("[youtube]") && lower.contains("sign in to confirm") {
+        return "YouTube requested sign-in verification. Check that the video is public, update yt-dlp and retry later.".into();
+    }
+
+    let deno_failure =
+        log.contains("Error running deno process") || log.contains("a.addOnDisposeCall");
+    if deno_failure && (fatal.is_none() || lower.contains("format") || lower.contains("deno")) {
+        let detail = fatal
+            .map(|line| format!(" {}", line.chars().take(180).collect::<String>()))
+            .unwrap_or_default();
+        return format!("YouTube extraction failed while running Deno.{detail} Update yt-dlp and Deno, then retry.");
+    }
 
     // Vimeo: anonymous OAuth is broken; Chrome cookies usually work.
     // https://github.com/yt-dlp/yt-dlp/issues/17271
@@ -206,7 +244,8 @@ Open Chrome, log into vimeo.com, then try again.\n\n\
 This app reads cookies from Chrome (`yt-dlp --cookies-from-browser chrome`). \
 On macOS, allow Keychain access if prompted.\n\n\
 On Windows, Chrome cookie import is broken (Chrome 127+ app-bound encryption), \
-so Vimeo is not currently usable on Windows in this app. YouTube is unaffected.".to_string();
+so Vimeo is not currently usable on Windows in this app. YouTube is unaffected."
+            .to_string();
     }
 
     // X / Twitter: guest token / auth failures
@@ -233,7 +272,8 @@ Text-only or image-only posts will fail (no video stream).".to_string();
         || (lower.contains("cookies-from-browser") && lower.contains("error"))
     {
         return "Could not read browser cookies. Install Chrome, log into the site there; \
-on macOS, allow Keychain access if prompted.".to_string();
+on macOS, allow Keychain access if prompted."
+            .to_string();
     }
 
     if lower.contains("impersonat")
@@ -241,7 +281,8 @@ on macOS, allow Keychain access if prompted.".to_string();
     {
         return "yt-dlp needs browser impersonation for this site. \
 Install curl_cffi support, e.g. pipx install \"yt-dlp[default,curl-cffi]\" \
-or use the official platform-specific yt-dlp binary.".to_string();
+or use the official platform-specific yt-dlp binary."
+            .to_string();
     }
 
     if trimmed.chars().count() <= STDERR_TRUNCATE {
@@ -271,10 +312,6 @@ fn single_http_url(stdout: &str) -> Option<String> {
     }
 }
 
-fn preview_temp_dir() -> PathBuf {
-    std::env::temp_dir().join("slop-video-downloader")
-}
-
 /// Find `{job_id}_preview.*` written by yt-dlp (job_id is a uuid, not site id).
 fn find_preview_file(temp_dir: &Path, job_id: &str) -> Result<String, String> {
     let preferred = temp_dir.join(format!("{job_id}_preview.mp4"));
@@ -283,8 +320,8 @@ fn find_preview_file(temp_dir: &Path, job_id: &str) -> Result<String, String> {
     }
 
     let prefix = format!("{job_id}_preview.");
-    let entries = std::fs::read_dir(temp_dir)
-        .map_err(|e| format!("Failed to read temp dir: {e}"))?;
+    let entries =
+        std::fs::read_dir(temp_dir).map_err(|e| format!("Failed to read temp dir: {e}"))?;
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -299,8 +336,8 @@ fn find_preview_file(temp_dir: &Path, job_id: &str) -> Result<String, String> {
 
 /// Parse yt-dlp `-J` JSON stdout into `VideoMeta`.
 pub fn parse_metadata_json(stdout: &[u8]) -> Result<VideoMeta, String> {
-    let v: Value = serde_json::from_slice(stdout)
-        .map_err(|e| format!("Failed to parse yt-dlp JSON: {e}"))?;
+    let v: Value =
+        serde_json::from_slice(stdout).map_err(|e| format!("Failed to parse yt-dlp JSON: {e}"))?;
 
     let id = v
         .get("id")
@@ -317,7 +354,8 @@ pub fn parse_metadata_json(stdout: &[u8]) -> Result<VideoMeta, String> {
     let duration_secs = v
         .get("duration")
         .and_then(|x| x.as_f64())
-        .ok_or_else(|| "yt-dlp JSON missing duration".to_string())?;
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .ok_or_else(|| "No usable video duration. Choose a finished recording.".to_string())?;
 
     let thumbnail_url = v
         .get("thumbnail")
@@ -328,6 +366,11 @@ pub fn parse_metadata_json(stdout: &[u8]) -> Result<VideoMeta, String> {
         id,
         title,
         duration_secs,
+        fps: v
+            .get("fps")
+            .and_then(|n| n.as_f64())
+            .filter(|fps| *fps > 0.0),
+        height: v.get("height").and_then(|n| n.as_u64()),
         thumbnail_url,
     })
 }
@@ -362,12 +405,22 @@ fn prefer_file_preview(url: &str) -> bool {
 
 #[tauri::command]
 pub async fn resolve_preview(
+    active: tauri::State<'_, crate::preview::ActivePreview>,
     url: String,
     force_file: Option<bool>,
 ) -> Result<PreviewResult, String> {
     let url = crate::source::normalize_source_url(&url)
         .ok_or_else(|| crate::source::UNSUPPORTED_SITE_MESSAGE.to_string())?;
 
+    if !force_file.unwrap_or(false) {
+        if let Some(path) = active.file(&url) {
+            return Ok(PreviewResult {
+                mode: "file".into(),
+                url_or_path: path.to_string_lossy().into_owned(),
+                note: Some("Cached preview".into()),
+            });
+        }
+    }
     let force_file = force_file.unwrap_or(false) || prefer_file_preview(&url);
     let pin = client_pin_required();
 
@@ -407,9 +460,8 @@ pub async fn resolve_preview(
     // 2) Local ≤720p (or best merged) preview — required for X/Vimeo.
     // Unique job id so we find the file without assuming YouTube-style ids.
     let job_id = uuid::Uuid::new_v4().to_string();
-    let temp_dir = preview_temp_dir();
-    std::fs::create_dir_all(&temp_dir)
-        .map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    let dir = crate::preview::PreviewDir::create()?;
+    let temp_dir = dir.path();
 
     let out_template = temp_dir
         .join(format!("{job_id}_preview.%(ext)s"))
@@ -431,9 +483,10 @@ pub async fn resolve_preview(
         return Err(truncate_err(&String::from_utf8_lossy(&dl_output.stderr)));
     }
 
-    let path = find_preview_file(&temp_dir, &job_id)?;
+    let path = find_preview_file(temp_dir, &job_id)?;
 
-    let note = Some("Using local preview (required for this site).".into());
+    active.register(url, PathBuf::from(&path), dir);
+    let note = Some("Local preview".into());
 
     Ok(PreviewResult {
         mode: "file".into(),
@@ -445,6 +498,14 @@ pub async fn resolve_preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn youtube_challenge_is_not_a_cookie_import_error() {
+        let message = format_ytdlp_error(
+            "ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser",
+        );
+        assert!(message.contains("YouTube requested sign-in"));
+    }
 
     #[test]
     fn metadata_args_shape() {
@@ -526,6 +587,25 @@ mod tests {
     }
 
     #[test]
+    fn reports_final_error_after_colored_warnings() {
+        let log = format!(
+            "WARNING: {}\n\x1b[31mERROR: [youtube] Video unavailable\x1b[0m",
+            "old version ".repeat(100)
+        );
+        assert_eq!(
+            format_ytdlp_error(&log),
+            "ERROR: [youtube] Video unavailable"
+        );
+    }
+
+    #[test]
+    fn explains_deno_failure_without_terminal_noise() {
+        let msg = format_ytdlp_error("WARNING: Error running deno process: \x1b[31ma.addOnDisposeCall\x1b[0m\nERROR: [youtube] Requested format is not available");
+        assert!(msg.contains("Deno") && msg.contains("Requested format"));
+        assert!(!msg.contains('\x1b'));
+    }
+
+    #[test]
     fn truncate_err_short() {
         assert_eq!(truncate_err("  boom  "), "boom");
     }
@@ -544,7 +624,10 @@ mod tests {
         let a = metadata_args("https://vimeo.com/184782959");
         assert!(a.contains(&"--cookies-from-browser".to_string()));
         assert!(a.contains(&"chrome".to_string()));
-        assert_eq!(a.last().map(String::as_str), Some("https://vimeo.com/184782959"));
+        assert_eq!(
+            a.last().map(String::as_str),
+            Some("https://vimeo.com/184782959")
+        );
     }
 
     #[test]
@@ -555,7 +638,9 @@ mod tests {
 
     #[test]
     fn x_prefers_file_preview() {
-        assert!(prefer_file_preview("https://x.com/i/status/1234567890123456789"));
+        assert!(prefer_file_preview(
+            "https://x.com/i/status/1234567890123456789"
+        ));
         assert!(prefer_file_preview("https://vimeo.com/123456789"));
     }
 
@@ -568,7 +653,11 @@ mod tests {
 
     #[test]
     fn youtube_preview_download_forces_working_client() {
-        let a = preview_download_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "/tmp/x.%(ext)s", true);
+        let a = preview_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/tmp/x.%(ext)s",
+            true,
+        );
         assert!(a.contains(&"--extractor-args".to_string()));
         assert!(a.contains(&YT_PLAYER_CLIENT.to_string()));
         // Client args must precede the `--` URL separator.
@@ -598,11 +687,13 @@ mod tests {
         ));
     }
 
-
     #[test]
     fn parses_stable_and_nightly_versions() {
         assert_eq!(parse_ytdlp_version("2026.07.04"), Some((2026, 7, 4)));
-        assert_eq!(parse_ytdlp_version("2026.08.20.234504"), Some((2026, 8, 20)));
+        assert_eq!(
+            parse_ytdlp_version("2026.08.20.234504"),
+            Some((2026, 8, 20))
+        );
         assert_eq!(parse_ytdlp_version("  2026.08.19\n"), Some((2026, 8, 19)));
         assert_eq!(parse_ytdlp_version("not-a-version"), None);
     }
@@ -629,11 +720,17 @@ mod tests {
 
     #[test]
     fn unpinned_youtube_args_carry_no_override() {
-        let a = preview_download_args("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "/tmp/x.%(ext)s", false);
+        let a = preview_download_args(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "/tmp/x.%(ext)s",
+            false,
+        );
         assert!(!a.contains(&"--extractor-args".to_string()));
         // Everything else is unchanged.
         assert!(a.contains(&PREVIEW_DL_FORMAT.to_string()));
-        assert_eq!(a.last().map(String::as_str), Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert_eq!(
+            a.last().map(String::as_str),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        );
     }
-
 }

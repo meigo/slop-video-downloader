@@ -1,20 +1,20 @@
 :root {
-  --bg: #141416;
-  --surface: #1c1c20;
-  --border: #2e2e34;
-  --text: #f0f0f2;
-  --muted: #9a9aa3;
+  --bg: #101013;
+  --surface: #1e1e22;
+  --border: #2e2e35;
+  --text: #f4f4f5;
+  --muted: #a1a1aa;
   --accent: #5b8cff;
   --accent-hover: #7aa3ff;
   /** Selection-loop mode (distinct from full-video play). */
-  --selection: #d4a017;
+  --selection: #d5b75d;
   --selection-hover: #e8b82a;
-  --danger: #f07178;
-  --disabled: #3a3a42;
+  --danger: #f87171;
+  --disabled: #52525b;
 
   color-scheme: dark;
   font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
-  font-size: 15px;
+  font-size: 14px;
   line-height: 1.45;
   font-weight: 400;
   color: var(--text);
@@ -50,9 +50,9 @@ button,
 input[type="text"],
 input[type="url"],
 select {
-  border-radius: 8px;
+  border-radius: 5px;
   border: 1px solid var(--border);
-  padding: 0.55em 0.9em;
+  padding: 0.45em 0.75em;
   background: var(--bg);
   transition: border-color 0.15s ease, background 0.15s ease;
 }
@@ -60,7 +60,7 @@ select {
 button {
   background: var(--accent);
   border-color: transparent;
-  color: #fff;
+  color: var(--bg);
   font-weight: 500;
   cursor: pointer;
 }
